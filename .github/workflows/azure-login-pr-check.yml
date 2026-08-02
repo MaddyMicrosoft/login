@@ -22,7 +22,7 @@ jobs:
            node-version: 24.x
 
        - name: installing node_modules
-         run: npm install 
+         run: npm ci 
 
        - name: Build GitHub Action
          run: npm run build

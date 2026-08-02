@@ -28,7 +28,7 @@ jobs:
 
     - name: 'Validate build'
       run: |
-        npm install
+        npm ci
         npm run build
 
     - name: Login with individual parameters
@@ -91,7 +91,7 @@ jobs:
 
     - name: 'Validate build'
       run: |
-        npm install
+        npm ci
         npm run build
 
     - name: Login with creds, missing parameters in creds

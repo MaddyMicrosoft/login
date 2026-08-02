@@ -27,7 +27,7 @@ jobs:
 
     - name: 'Validate build'
       run: |
-        npm install
+        npm ci
         npm run build
         
     - name: 'Run L0 tests'
@@ -119,7 +119,7 @@ jobs:
 
     - name: 'Validate build'
       run: |
-        npm install
+        npm ci
         npm run build
 
     - name: Login with creds, disable ps session
@@ -289,7 +289,7 @@ jobs:
 
     - name: 'Validate build'
       run: |
-        npm install
+        npm ci
         npm run build
         
     - name: 'Run L0 tests'
