@@ -4,11 +4,12 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
+  id-token: write
 
 jobs:
-  test-login:
+  real-login:
+    name: Real Azure login with test branch
     runs-on: ubuntu-latest
     environment: Automation test
 
@@ -30,3 +31,141 @@ jobs:
             $ctx = Get-AzContext
             if (-not $ctx) { throw "No Az context found" }
             $ctx.Environment.Name
+
+  ps-injection-regression:
+    name: PowerShell injection regression
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout test branch
+        uses: actions/checkout@v6
+        with:
+          ref: test_release
+
+      - name: Set Node.js 24.x
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.x
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build action
+        run: npm run build
+
+      - name: Verify single quote payloads do not execute
+        shell: bash
+        run: |
+          node <<'NODE'
+          const childProcess = require("child_process");
+          const fs = require("fs");
+          const os = require("os");
+          const path = require("path");
+          const ts = require("typescript");
+
+          require.extensions[".ts"] = (module, filename) => {
+            const source = fs.readFileSync(filename, "utf8");
+            const output = ts.transpileModule(source, {
+              compilerOptions: {
+                esModuleInterop: true,
+                module: ts.ModuleKind.CommonJS,
+                target: ts.ScriptTarget.ES2019,
+              },
+              fileName: filename,
+            });
+            module._compile(output.outputText, filename);
+          };
+
+          const AzPSScriptBuilder = require("./src/PowerShell/AzPSScriptBuilder").default;
+          const { LoginConfig } = require("./src/common/LoginConfig");
+
+          function psSingleQuoted(value) {
+            return String(value).replace(/'/g, "''");
+          }
+
+          function baseConfig(overrides) {
+            return {
+              authType: LoginConfig.AUTH_TYPE_SERVICE_PRINCIPAL,
+              environment: "azurecloud",
+              servicePrincipalId: "00000000-0000-0000-0000-000000000001",
+              servicePrincipalSecret: "fake-secret",
+              tenantId: "00000000-0000-0000-0000-000000000002",
+              subscriptionId: "00000000-0000-0000-0000-000000000003",
+              resourceManagerEndpointUrl: undefined,
+              ...overrides,
+            };
+          }
+
+          async function runCase(testCase) {
+            const markerPath = path.join(
+              process.env.RUNNER_TEMP || os.tmpdir(),
+              `azure-login-ps-injection-${testCase.name}.txt`
+            );
+            if (fs.existsSync(markerPath)) {
+              fs.rmSync(markerPath, { force: true });
+            }
+
+            const payload = `safe'; Set-Content -Path '${psSingleQuoted(markerPath)}' -Value '${testCase.name}'; #`;
+            const config = testCase.config(payload);
+            const [, loginScript] = await AzPSScriptBuilder.getAzPSLoginScript(config);
+            const mockAndRun = `
+          function Connect-AzAccount { }
+          function Add-AzEnvironment { }
+          ${loginScript}
+          `;
+
+            const result = childProcess.spawnSync(
+              "pwsh",
+              ["-NoProfile", "-NonInteractive", "-Command", mockAndRun],
+              { encoding: "utf8" }
+            );
+
+            if (result.status !== 0) {
+              throw new Error(
+                `PowerShell failed for ${testCase.name}\nSTDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}`
+              );
+            }
+
+            if (fs.existsSync(markerPath)) {
+              throw new Error(
+                `PowerShell injection payload executed for ${testCase.name}; marker was created at ${markerPath}`
+              );
+            }
+
+            console.log(`PASS: ${testCase.name}`);
+          }
+
+          async function main() {
+            const testCases = [
+              {
+                name: "client-id",
+                config: (payload) => baseConfig({ servicePrincipalId: payload }),
+              },
+              {
+                name: "tenant-id",
+                config: (payload) => baseConfig({ tenantId: payload }),
+              },
+              {
+                name: "subscription-id",
+                config: (payload) => baseConfig({ subscriptionId: payload }),
+              },
+              {
+                name: "resource-manager-endpoint-url",
+                config: (payload) =>
+                  baseConfig({
+                    environment: "azurestack",
+                    resourceManagerEndpointUrl: payload,
+                  }),
+              },
+            ];
+
+            for (const testCase of testCases) {
+              await runCase(testCase);
+            }
+          }
+
+          main().catch((error) => {
+            console.error(error);
+            process.exit(1);
+          });
+          NODE
