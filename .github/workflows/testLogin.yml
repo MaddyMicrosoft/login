@@ -1,25 +1,32 @@
 name: Test Login
-on: [push, workflow_dispatch]
 
-jobs: 
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
   test-login:
     runs-on: ubuntu-latest
-    steps:
-    - name: Login
-      uses: teresaritorto/login@test_release
-      with:
-        creds: ${{ secrets.AZURE_CREDENTIALS }}
-        enable-AzPSSession: true
+    environment: Automation test
 
-    - name: Run Azure CLI
-      run: |
-        az account show
-        az group list
-		
-    - name: Run Azure PowerShell Action
-      uses: azure/powershell@v1
-      with:
-        azPSVersion: latest
-        inlineScript: |
-          Get-AzContext
-          Get-AzResourceGroup
+    steps:
+      - name: Login
+        uses: teresaritorto/login@test_release
+        with:
+          creds: ${{ secrets.SP1 }}
+          enable-AzPSSession: true
+
+      - name: Run Azure CLI
+        run: |
+          az account show --output none
+          az group list --output none
+
+      - name: Run Azure PowerShell Action
+        uses: azure/powershell@v3
+        with:
+          azPSVersion: latest
+          inlineScript: |
+            Get-AzContext
+            Get-AzResourceGroup
