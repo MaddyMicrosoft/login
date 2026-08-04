@@ -13,7 +13,7 @@ jobs:
 
     steps:
       - name: Login
-        uses: teresaritorto/login@test_release
+        uses: azure/login@releases/v3.0.1
         with:
           creds: ${{ secrets.SP1 }}
           enable-AzPSSession: true
