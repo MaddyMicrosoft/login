@@ -15,7 +15,7 @@ jobs:
 
     steps:
       - name: Login with test branch
-        uses: azure/login@releases/v2.3.1
+        uses: MaddyMicrosoft/login@d5189a61e7fcf27d8c721f2a56dad25941833ae0
         with:
           creds: ${{ secrets.SP1 }}
           enable-AzPSSession: true
@@ -32,15 +32,16 @@ jobs:
             if (-not $ctx) { throw "No Az context found" }
             $ctx.Environment.Name
 
-  ps-injection-regression:
-    name: PowerShell injection regression
+  run-unit-tests:
+    name: Run unit tests from #600 test-release SHA
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout test branch
+      - name: Checkout PR 600 code at test-release SHA
         uses: actions/checkout@v6
         with:
-          ref: test_release
+          repository: MaddyMicrosoft/login
+          ref: d5189a61e7fcf27d8c721f2a56dad25941833ae0
 
       - name: Set Node.js 24.x
         uses: actions/setup-node@v6
@@ -48,12 +49,37 @@ jobs:
           node-version: 24.x
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install
 
       - name: Build action
         run: npm run build
 
-      - name: Verify single quote payloads do not execute
+      - name: Run unit tests (includes SECURITY regression tests)
+        run: npm test
+
+  ps-injection-regression:
+    name: End-to-end PS injection regression (#600 refactor)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout PR 600 code at test-release SHA
+        uses: actions/checkout@v6
+        with:
+          repository: MaddyMicrosoft/login
+          ref: d5189a61e7fcf27d8c721f2a56dad25941833ae0
+
+      - name: Set Node.js 24.x
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.x
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build action
+        run: npm run build
+
+      - name: Verify adversarial payloads reach pwsh as inert parameter values
         shell: bash
         run: |
           node <<'NODE'
@@ -79,21 +105,24 @@ jobs:
           const AzPSScriptBuilder = require("./src/PowerShell/AzPSScriptBuilder").default;
           const { LoginConfig } = require("./src/common/LoginConfig");
 
-          function psSingleQuoted(value) {
-            return String(value).replace(/'/g, "''");
-          }
+          // Every payload is a classic PowerShell escape-out-of-string attack:
+          // if the value were ever interpolated into a single-quoted PS literal,
+          // Set-Content would run and create the marker file. The #600 refactor
+          // passes values through argv + param() binding instead of string
+          // interpolation, so pwsh sees them as literal $Tenant / $Subscription /
+          // $ApplicationId / $ArmEndpoint values and Set-Content never runs.
 
           function baseConfig(overrides) {
-            return {
-              authType: LoginConfig.AUTH_TYPE_SERVICE_PRINCIPAL,
-              environment: "azurecloud",
-              servicePrincipalId: "00000000-0000-0000-0000-000000000001",
-              servicePrincipalSecret: "fake-secret",
-              tenantId: "00000000-0000-0000-0000-000000000002",
-              subscriptionId: "00000000-0000-0000-0000-000000000003",
-              resourceManagerEndpointUrl: undefined,
-              ...overrides,
-            };
+            const cfg = new LoginConfig();
+            cfg.authType = LoginConfig.AUTH_TYPE_SERVICE_PRINCIPAL;
+            cfg.environment = "azurecloud";
+            cfg.servicePrincipalId = "00000000-0000-0000-0000-000000000001";
+            cfg.servicePrincipalSecret = "fake-secret";
+            cfg.tenantId = "00000000-0000-0000-0000-000000000002";
+            cfg.subscriptionId = "00000000-0000-0000-0000-000000000003";
+            cfg.resourceManagerEndpointUrl = undefined;
+            Object.assign(cfg, overrides);
+            return cfg;
           }
 
           async function runCase(testCase) {
@@ -101,71 +130,95 @@ jobs:
               process.env.RUNNER_TEMP || os.tmpdir(),
               `azure-login-ps-injection-${testCase.name}.txt`
             );
-            if (fs.existsSync(markerPath)) {
-              fs.rmSync(markerPath, { force: true });
+            if (fs.existsSync(markerPath)) fs.rmSync(markerPath, { force: true });
+
+            // Escape any single quotes in the marker path so PS itself parses
+            // the payload as a valid single-quoted string. The payload's whole
+            // point is to close that string early and run Set-Content.
+            const psQuotedMarker = markerPath.replace(/'/g, "''");
+            const payload = `safe'; Set-Content -Path '${psQuotedMarker}' -Value '${testCase.name}'; #`;
+
+            const config = testCase.config(payload);
+            const { args, env } = await AzPSScriptBuilder.getAzPSLoginInvocation(config);
+
+            // Sanity: the payload MUST appear as its own argv element, never
+            // concatenated into another element. That's what proves the refactor
+            // is not doing any string interpolation.
+            const payloadIsDiscreteArgvElement = args.includes(payload);
+            const payloadInlinedIntoAnyArg =
+              args.some(a => a !== payload && a.includes(payload));
+            if (!payloadIsDiscreteArgvElement && testCase.expectedInArgv) {
+              throw new Error(
+                `${testCase.name}: payload should appear as its own argv element but doesn't. args=${JSON.stringify(args)}`
+              );
+            }
+            if (payloadInlinedIntoAnyArg) {
+              throw new Error(
+                `${testCase.name}: payload was inlined into another argv element — string interpolation regression. args=${JSON.stringify(args)}`
+              );
             }
 
-            const payload = `safe'; Set-Content -Path '${psSingleQuoted(markerPath)}' -Value '${testCase.name}'; #`;
-            const config = testCase.config(payload);
-            const [, loginScript] = await AzPSScriptBuilder.getAzPSLoginScript(config);
-            const mockAndRun = `
-          function Connect-AzAccount { }
-          function Add-AzEnvironment { }
-          ${loginScript}
-          `;
+            // Wrap the real AzPSLogin.ps1 so mocked Connect-AzAccount /
+            // Add-AzEnvironment absorb what would otherwise be a real login call.
+            // `. <script>` dot-sources so the param() block on the real file
+            // still receives our args exactly as production would.
+            const wrapperPath = path.join(
+              process.env.RUNNER_TEMP || os.tmpdir(),
+              `wrapper-${testCase.name}.ps1`
+            );
+            const realScript = path.resolve("./src/PowerShell/AzPSLogin.ps1");
+            fs.writeFileSync(
+              wrapperPath,
+              `function Connect-AzAccount { param([Parameter(ValueFromRemainingArguments=$true)]$rest) }\n` +
+              `function Add-AzEnvironment { param([Parameter(ValueFromRemainingArguments=$true)]$rest) }\n` +
+              `. '${realScript.replace(/'/g, "''")}' @Args\n`
+            );
+
+            // Rebuild args to point at the wrapper instead of the real .ps1.
+            // The invocation-builder always emits [-File, <path>, ...] so we
+            // replace the second element.
+            const wrapperArgs = [...args];
+            const fileIndex = wrapperArgs.indexOf("-File");
+            wrapperArgs[fileIndex + 1] = wrapperPath;
 
             const result = childProcess.spawnSync(
               "pwsh",
-              ["-NoProfile", "-NonInteractive", "-Command", mockAndRun],
-              { encoding: "utf8" }
+              ["-NoProfile", "-NonInteractive", ...wrapperArgs],
+              { encoding: "utf8", env: { ...process.env, ...env } }
             );
+
+            fs.rmSync(wrapperPath, { force: true });
 
             if (result.status !== 0) {
               throw new Error(
-                `PowerShell failed for ${testCase.name}\nSTDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}`
+                `pwsh exited ${result.status} for ${testCase.name}\nSTDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}`
               );
             }
 
             if (fs.existsSync(markerPath)) {
               throw new Error(
-                `PowerShell injection payload executed for ${testCase.name}; marker was created at ${markerPath}`
+                `INJECTION EXECUTED for ${testCase.name}: marker file was created at ${markerPath}\nSTDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}`
               );
             }
 
-            console.log(`PASS: ${testCase.name}`);
+            console.log(`PASS: ${testCase.name} — payload arrived as inert data`);
           }
 
           async function main() {
             const testCases = [
-              {
-                name: "client-id",
-                config: (payload) => baseConfig({ servicePrincipalId: payload }),
-              },
-              {
-                name: "tenant-id",
-                config: (payload) => baseConfig({ tenantId: payload }),
-              },
-              {
-                name: "subscription-id",
-                config: (payload) => baseConfig({ subscriptionId: payload }),
-              },
-              {
-                name: "resource-manager-endpoint-url",
-                config: (payload) =>
-                  baseConfig({
-                    environment: "azurestack",
-                    resourceManagerEndpointUrl: payload,
-                  }),
-              },
+              { name: "tenant-id",       expectedInArgv: true,
+                config: (p) => baseConfig({ tenantId: p }) },
+              { name: "subscription-id", expectedInArgv: true,
+                config: (p) => baseConfig({ subscriptionId: p }) },
+              { name: "client-id",       expectedInArgv: true,
+                config: (p) => baseConfig({ servicePrincipalId: p }) },
+              { name: "arm-endpoint",    expectedInArgv: true,
+                config: (p) => baseConfig({ environment: "azurestack", resourceManagerEndpointUrl: p }) },
             ];
 
-            for (const testCase of testCases) {
-              await runCase(testCase);
-            }
+            for (const tc of testCases) await runCase(tc);
+            console.log("\nAll adversarial payloads passed through as inert data. #600 refactor is safe end-to-end.");
           }
 
-          main().catch((error) => {
-            console.error(error);
-            process.exit(1);
-          });
+          main().catch(err => { console.error(err); process.exit(1); });
           NODE

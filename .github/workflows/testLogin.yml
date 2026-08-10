@@ -13,7 +13,7 @@ jobs:
 
     steps:
       - name: Login
-        uses: azure/login@releases/v2.3.1
+        uses: MaddyMicrosoft/login@d5189a61e7fcf27d8c721f2a56dad25941833ae0
         with:
           creds: ${{ secrets.SP1 }}
           enable-AzPSSession: true
